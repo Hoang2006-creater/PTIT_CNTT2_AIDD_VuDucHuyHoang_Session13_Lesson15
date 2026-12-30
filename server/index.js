@@ -32,6 +32,19 @@ const MIME_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
 };
 
+const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const parseRoomId = (value) => {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value > 0 ? value : null;
+  }
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+};
+
 const send = (response, status, body) => {
   response.writeHead(status, {'content-type': 'application/json; charset=utf-8'});
   response.end(JSON.stringify(body));
@@ -74,6 +87,7 @@ const serveFrontend = (request, response, pathname) => {
 };
 
 createServer(async (request, response) => {
+  try {
   const url = new URL(request.url, 'http://localhost');
   if (request.method === 'GET' && url.pathname === '/api/health') {
     return send(response, 200, {ok: true});
@@ -109,8 +123,11 @@ createServer(async (request, response) => {
     for await (const chunk of request) raw += chunk;
     let body;
     try {
-      body = JSON.parse(raw) || {};
+      body = JSON.parse(raw);
     } catch {
+      return send(response, 400, {error: 'Dữ liệu không hợp lệ'});
+    }
+    if (!isPlainObject(body)) {
       return send(response, 400, {error: 'Dữ liệu không hợp lệ'});
     }
     const {
@@ -125,9 +142,10 @@ createServer(async (request, response) => {
       skipConflicts = false,
     } = body;
 
+    const parsedRoomId = parseRoomId(roomId);
     const isValidDate = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && addDaysISO(date, 0) === date;
     const isFilled = (value) => typeof value === 'string' && value.trim() !== '';
-    const room = db.prepare('SELECT id FROM rooms WHERE id = ?').get(Number(roomId) || 0);
+    const room = parsedRoomId ? db.prepare('SELECT id FROM rooms WHERE id = ?').get(parsedRoomId) : null;
     if (!room || !isFilled(owner) || !isFilled(title) || !isValidDate || !isValidTimeRange(startTime, endTime)) {
       return send(response, 400, {error: 'Thông tin chưa hợp lệ'});
     }
@@ -137,10 +155,10 @@ createServer(async (request, response) => {
     );
 
     if (!repeatWeekly) {
-      const clash = clashStmt.get(roomId, date, endTime, startTime);
+      const clash = clashStmt.get(parsedRoomId, date, endTime, startTime);
       if (clash) return send(response, 409, {error: 'Phòng đã có người đặt trong giờ này'});
       db.prepare("INSERT INTO bookings (room_id, owner, title, date, start_time, end_time, status) VALUES (?, ?, ?, ?, ?, ?, 'booked')").run(
-        roomId, owner, title, date, startTime, endTime,
+        parsedRoomId, owner, title, date, startTime, endTime,
       );
       return send(response, 201, {ok: true});
     }
@@ -153,7 +171,7 @@ createServer(async (request, response) => {
     const conflictDates = [];
     const availableDates = [];
     for (const candidateDate of candidateDates) {
-      if (clashStmt.get(roomId, candidateDate, endTime, startTime)) {
+      if (clashStmt.get(parsedRoomId, candidateDate, endTime, startTime)) {
         conflictDates.push(candidateDate);
       } else {
         availableDates.push(candidateDate);
@@ -180,7 +198,7 @@ createServer(async (request, response) => {
     db.exec('BEGIN');
     try {
       for (const availableDate of availableDates) {
-        insertStmt.run(roomId, owner, title, availableDate, startTime, endTime, seriesId);
+        insertStmt.run(parsedRoomId, owner, title, availableDate, startTime, endTime, seriesId);
       }
       db.exec('COMMIT');
     } catch (error) {
@@ -209,7 +227,10 @@ createServer(async (request, response) => {
       } catch {
         return send(response, 400, {error: 'Dữ liệu không hợp lệ'});
       }
-      if (parsed?.scope === 'following') scope = 'following';
+      if (!isPlainObject(parsed)) {
+        return send(response, 400, {error: 'Dữ liệu không hợp lệ'});
+      }
+      if (parsed.scope === 'following') scope = 'following';
     }
 
     const existing = db
@@ -253,8 +274,11 @@ createServer(async (request, response) => {
     for await (const chunk of request) raw += chunk;
     let payload;
     try {
-      payload = (raw.trim() && JSON.parse(raw)) || {};
+      payload = raw.trim() ? JSON.parse(raw) : {};
     } catch {
+      return send(response, 400, {error: 'Dữ liệu không hợp lệ'});
+    }
+    if (!isPlainObject(payload)) {
       return send(response, 400, {error: 'Dữ liệu không hợp lệ'});
     }
 
@@ -298,4 +322,10 @@ createServer(async (request, response) => {
     }
   }
   return send(response, 404, {error: 'Không tìm thấy'});
+  } catch {
+    if (!response.headersSent) {
+      return send(response, 500, {error: 'Lỗi máy chủ nội bộ'});
+    }
+    response.end();
+  }
 }).listen(port, () => console.log(`App listening on port ${port}`));
