@@ -14,6 +14,9 @@ import {db} from './db.js';
 
 const distDir = resolve(fileURLToPath(new URL('../dist', import.meta.url)));
 const port = Number(process.env.PORT) || 5191;
+const MAX_BODY_BYTES = 16 * 1024;
+const MAX_TITLE_LENGTH = 200;
+const MAX_OWNER_LENGTH = 100;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -43,6 +46,26 @@ const parseRoomId = (value) => {
     return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
   }
   return null;
+};
+
+const readBody = async (request) => {
+  const chunks = [];
+  let totalBytes = 0;
+  let tooLarge = false;
+  for await (const chunk of request) {
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    totalBytes += buf.length;
+    if (totalBytes > MAX_BODY_BYTES) {
+      tooLarge = true;
+      if (totalBytes > MAX_BODY_BYTES * 64) {
+        request.destroy();
+        break;
+      }
+      continue;
+    }
+    chunks.push(buf);
+  }
+  return {raw: tooLarge ? '' : Buffer.concat(chunks).toString('utf8'), tooLarge};
 };
 
 const send = (response, status, body) => {
@@ -119,8 +142,10 @@ createServer(async (request, response) => {
   }
 
   if (request.method === 'POST' && url.pathname === '/api/bookings') {
-    let raw = '';
-    for await (const chunk of request) raw += chunk;
+    const {raw, tooLarge} = await readBody(request);
+    if (tooLarge) {
+      return send(response, 413, {error: 'Dữ liệu gửi lên quá lớn (tối đa 16 KB)'});
+    }
     let body;
     try {
       body = JSON.parse(raw);
@@ -144,9 +169,16 @@ createServer(async (request, response) => {
 
     const parsedRoomId = parseRoomId(roomId);
     const isValidDate = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && addDaysISO(date, 0) === date;
-    const isFilled = (value) => typeof value === 'string' && value.trim() !== '';
+    const isFilled = (value, maxLength) =>
+      typeof value === 'string' && value.trim() !== '' && value.trim().length <= maxLength;
     const room = parsedRoomId ? db.prepare('SELECT id FROM rooms WHERE id = ?').get(parsedRoomId) : null;
-    if (!room || !isFilled(owner) || !isFilled(title) || !isValidDate || !isValidTimeRange(startTime, endTime)) {
+    if (
+      !room ||
+      !isFilled(owner, MAX_OWNER_LENGTH) ||
+      !isFilled(title, MAX_TITLE_LENGTH) ||
+      !isValidDate ||
+      !isValidTimeRange(startTime, endTime)
+    ) {
       return send(response, 400, {error: 'Thông tin chưa hợp lệ'});
     }
 
@@ -217,8 +249,10 @@ createServer(async (request, response) => {
   const cancelMatch = url.pathname.match(/^\/api\/bookings\/(\d+)\/cancel$/);
   if ((request.method === 'PATCH' || request.method === 'POST') && cancelMatch) {
     const bookingId = Number(cancelMatch[1]);
-    let raw = '';
-    for await (const chunk of request) raw += chunk;
+    const {raw, tooLarge} = await readBody(request);
+    if (tooLarge) {
+      return send(response, 413, {error: 'Dữ liệu gửi lên quá lớn (tối đa 16 KB)'});
+    }
     let scope = 'single';
     if (raw.trim()) {
       let parsed;
@@ -270,8 +304,10 @@ createServer(async (request, response) => {
   const rescheduleMatch = url.pathname.match(/^\/api\/bookings\/(\d+)\/reschedule$/);
   if (request.method === 'PATCH' && rescheduleMatch) {
     const bookingId = Number(rescheduleMatch[1]);
-    let raw = '';
-    for await (const chunk of request) raw += chunk;
+    const {raw, tooLarge} = await readBody(request);
+    if (tooLarge) {
+      return send(response, 413, {error: 'Dữ liệu gửi lên quá lớn (tối đa 16 KB)'});
+    }
     let payload;
     try {
       payload = raw.trim() ? JSON.parse(raw) : {};
